@@ -71,8 +71,7 @@ jobs:
         run: |
           psql -h 127.0.0.1 -p 5432 -U postgres -d gis \
             -v ON_ERROR_STOP=1 \
-            -f scripts/merge_dual_carriageways.sql
-
+            -f .github/workflows/scripts/merge_dual_carriageways.sql
       - name: Export merged roads GeoJSON and build PMTiles
         env:
           PGPASSWORD: gis
