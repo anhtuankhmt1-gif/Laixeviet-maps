@@ -1,0 +1,123 @@
+name: Build Vietnam Merged PMTiles
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Tự động cập nhật bản đồ gộp đường đôi vào ngày 1 hằng tháng (02:00 UTC)
+    - cron: '0 2 1 * *'
+
+permissions:
+  contents: write
+
+jobs:
+  build-pmtiles:
+    runs-on: ubuntu-latest
+    services:
+      postgis:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_DB: gis
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: gis
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install osm2pgsql, gdal-bin, tippecanoe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            osm2pgsql postgresql-client gdal-bin tippecanoe curl
+
+      - name: Download Vietnam OSM PBF (Geofabrik)
+        run: |
+          curl -fL --retry 3 \
+            -o vietnam-latest.osm.pbf \
+            https://download.geofabrik.de/asia/vietnam-latest.osm.pbf
+          ls -lh vietnam-latest.osm.pbf
+
+      - name: Import Vietnam roads into PostGIS
+        env:
+          PGPASSWORD: gis
+        run: |
+          osm2pgsql --create --slim --drop \
+            --host 127.0.0.1 --port 5432 --username postgres --database gis \
+            --hstore-all \
+            vietnam-latest.osm.pbf
+
+      - name: Collapse dual carriageways into single centerlines
+        env:
+          PGPASSWORD: gis
+        run: |
+          psql -h 127.0.0.1 -p 5432 -U postgres -d gis \
+            -v ON_ERROR_STOP=1 \
+            -f scripts/merge_dual_carriageways.sql
+
+      - name: Export merged roads GeoJSON and build PMTiles
+        env:
+          PGPASSWORD: gis
+        run: |
+          ogr2ogr -f GeoJSONSeq vn_roads_merged.geojsonl \
+            "PG:host=127.0.0.1 port=5432 dbname=gis user=postgres password=gis" \
+            -sql "SELECT name, highway, is_merged_dual, geom FROM vn_roads_merged WHERE geom IS NOT NULL"
+          tippecanoe -o vietnam-merged.pmtiles \
+            --force \
+            --read-parallel \
+            --layer=transportation \
+            --minimum-zoom=6 \
+            --maximum-zoom=14 \
+            --drop-densest-as-needed \
+            vn_roads_merged.geojsonl
+          sha256sum vietnam-merged.pmtiles > vietnam-merged.pmtiles.sha256
+          cat vietnam-merged.pmtiles.sha256
+          ls -lh vietnam-merged.pmtiles
+
+      - name: Upload vietnam-merged.pmtiles artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vietnam-merged-pmtiles
+          path: |
+            vietnam-merged.pmtiles
+            vietnam-merged.pmtiles.sha256
+          retention-days: 30
+
+      - name: Publish to Public Map Repo Release (optional - private app repo)
+        if: ${{ secrets.MAPS_RELEASE_REPO != '' && secrets.MAPS_RELEASE_TOKEN != '' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: ${{ secrets.MAPS_RELEASE_REPO }}
+          tag_name: latest
+          name: Vietnam Merged PMTiles (latest)
+          make_latest: "true"
+          generate_release_notes: false
+          token: ${{ secrets.MAPS_RELEASE_TOKEN }}
+          body: |
+            Bản đồ vector đường bộ Việt Nam đã gộp đường đôi (`vietnam-merged.pmtiles`).
+            Xem mã kiểm tra SHA-256 trong file `vietnam-merged.pmtiles.sha256`.
+          files: |
+            vietnam-merged.pmtiles
+            vietnam-merged.pmtiles.sha256
+
+      - name: Publish to Current Repo GitHub Release (default - 0 secrets needed)
+        if: ${{ secrets.MAPS_RELEASE_REPO == '' || secrets.MAPS_RELEASE_TOKEN == '' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Vietnam Merged PMTiles (latest)
+          make_latest: "true"
+          generate_release_notes: false
+          token: ${{ secrets.GITHUB_TOKEN }}
+          body: |
+            Bản đồ vector đường bộ Việt Nam đã gộp đường đôi (`vietnam-merged.pmtiles`).
+            Xem mã kiểm tra SHA-256 trong file `vietnam-merged.pmtiles.sha256`.
+          files: |
+            vietnam-merged.pmtiles
+            vietnam-merged.pmtiles.sha256
