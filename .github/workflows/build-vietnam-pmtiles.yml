@@ -58,6 +58,8 @@ jobs:
         env:
           PGPASSWORD: gis
         run: |
+          psql -h 127.0.0.1 -p 5432 -U postgres -d gis -v ON_ERROR_STOP=1 \
+            -c "CREATE EXTENSION IF NOT EXISTS hstore;"
           osm2pgsql --create --slim --drop \
             --host 127.0.0.1 --port 5432 --username postgres --database gis \
             --hstore-all \
