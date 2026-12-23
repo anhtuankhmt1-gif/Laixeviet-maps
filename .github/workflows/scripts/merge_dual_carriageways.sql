@@ -1,4 +1,3 @@
-```sql
 -- Gộp các nhánh đường đôi (dual carriageway) một chiều song song thành 1 đường tim (centerline)
 -- Dùng trong workflow .github/workflows/build-vietnam-pmtiles.yml (PostGIS + SFCGAL).
 -- Yêu cầu extension: postgis, postgis_sfcgal.
@@ -68,4 +67,3 @@ WHERE highway IN ('motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'uncl
   );
 
 CREATE INDEX idx_vn_roads_merged_geom ON vn_roads_merged USING GIST (geom);
-```
