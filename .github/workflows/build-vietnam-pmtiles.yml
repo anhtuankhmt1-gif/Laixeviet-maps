@@ -12,6 +12,9 @@ permissions:
 jobs:
   build-pmtiles:
     runs-on: ubuntu-latest
+    env:
+      MAPS_RELEASE_REPO: ${{ secrets.MAPS_RELEASE_REPO }}
+      MAPS_RELEASE_TOKEN: ${{ secrets.MAPS_RELEASE_TOKEN }}
     services:
       postgis:
         image: postgis/postgis:16-3.4
@@ -35,7 +38,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            osm2pgsql postgresql-client gdal-bin tippecanoe curl
+            osm2pgsql postgresql-client gdal-bin curl build-essential libsqlite3-dev zlib1g-dev git
+          if ! command -v tippecanoe >/dev/null 2>&1; then
+            if ! sudo apt-get install -y --no-install-recommends tippecanoe; then
+              git clone --depth 1 https://github.com/felt/tippecanoe.git /tmp/tippecanoe
+              make -C /tmp/tippecanoe -j"$(nproc)"
+              sudo make -C /tmp/tippecanoe install
+            fi
+          fi
 
       - name: Download Vietnam OSM PBF (Geofabrik)
         run: |
@@ -90,7 +100,7 @@ jobs:
           retention-days: 30
 
       - name: Publish to Public Map Repo Release (optional - private app repo)
-        if: ${{ secrets.MAPS_RELEASE_REPO != '' && secrets.MAPS_RELEASE_TOKEN != '' }}
+        if: ${{ env.MAPS_RELEASE_REPO != '' && env.MAPS_RELEASE_TOKEN != '' }}
         uses: softprops/action-gh-release@v2
         with:
           repository: ${{ secrets.MAPS_RELEASE_REPO }}
@@ -107,7 +117,7 @@ jobs:
             vietnam-merged.pmtiles.sha256
 
       - name: Publish to Current Repo GitHub Release (default - 0 secrets needed)
-        if: ${{ secrets.MAPS_RELEASE_REPO == '' || secrets.MAPS_RELEASE_TOKEN == '' }}
+        if: ${{ env.MAPS_RELEASE_REPO == '' || env.MAPS_RELEASE_TOKEN == '' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
