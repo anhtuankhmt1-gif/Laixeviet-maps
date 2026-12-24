@@ -176,7 +176,8 @@ CREATE INDEX idx_merged_dual_roads_geom ON merged_dual_roads USING GIST (geom);
 SELECT
     class,
     COUNT(*) AS merged_segments,
-    ROUND(SUM(ST_Length(geom::geography)) / 1000.0, 2) AS total_km
+        ROUND((SUM(ST_Length(geom::geography)) / 1000.0)::numeric, 2) AS total_km
+
 FROM merged_dual_roads
 GROUP BY class
 ORDER BY total_km DESC;
