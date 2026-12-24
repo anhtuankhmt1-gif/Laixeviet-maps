@@ -1,21 +1,16 @@
 
 -- =============================================================================
--- merge_dual_carriageways.sql (v6.9 — Lái Xe Việt)
--- Mục đích: Gộp các cặp đường đôi 1 chiều song song (motorway, trunk, primary,
--- secondary) thành 1 đường tim duy nhất có thuộc tính `is_merged_dual = true`
--- để lớp `vn-merged-roads-src` trên MapLibre hiển thị gọn đẹp, không bị tách đôi.
+-- merge_dual_carriageways.sql (v7.0 FULL UNION ALL — Lái Xe Việt)
+-- Mục đích: Xuất TOÀN BỘ mạng đường motorway/trunk/primary/secondary để thay thế
+-- triệt để lớp đường nền OpenFreeMap (KHÔNG bị 3 đường song song như bản overlay):
+--   1. Các cặp đường đôi 1 chiều song song -> gộp thành 1 đường tim (`is_merged_dual = true`).
+--   2. Các đoạn đường đơn KHÔNG nằm trong cụm gộp -> giữ nguyên hình học gốc (`is_merged_dual = false`).
 --
 -- Cách dùng trong repo `anhtuankhmt1-gif/Laixeviet-maps`:
---   1. Ghi đè file `.github/workflows/scripts/merge_dual_carriageways.sql`.
+--   1. Ghi đè `.github/workflows/scripts/merge_dual_carriageways.sql`.
 --   2. Chạy lại GitHub Actions workflow `build-pmtiles`.
---
--- Cải tiến v6.9:
---   - Làm sạch polygon hành lang bằng `ST_MakeValid` + `ST_SimplifyPreserveTopology`
---     trước khi đưa vào `ST_ApproximateMedialAxis` (chạy nhanh hơn & ít lỗi CGAL).
---   - Bọc từng cluster trong `BEGIN ... EXCEPTION WHEN OTHERS` để nếu 1 vài cụm
---     OSM lỗi hình học, tự fallback `ST_LineMerge` cho riêng cụm đó chứ KHÔNG
---     làm sập cả job GitHub Actions.
---   - Vẫn giữ tự phát hiện `postgis_sfcgal` (không có thì chạy pure PostGIS).
+--   3. Sau khi tải `vietnam-merged.pmtiles` mới về app, đổi
+--      `ENABLE_FULL_REPLACED_MERGED_ROADS = true` trong `MainMapStyleHelpers.kt`.
 -- =============================================================================
 
 CREATE EXTENSION IF NOT EXISTS postgis;
@@ -30,7 +25,7 @@ END $$;
 
 DO $$
 BEGIN
-    RAISE NOTICE 'Bắt đầu gộp đường đôi (motorway/trunk/primary/secondary), eps=35.0m, buffer=19.0m';
+    RAISE NOTICE 'Bắt đầu gộp đường đôi (FULL UNION ALL: motorway/trunk/primary/secondary), eps=35.0m, buffer=19.0m';
 END $$;
 
 DROP TABLE IF EXISTS dual_candidates;
@@ -52,9 +47,9 @@ WHERE highway IN ('motorway', 'trunk', 'primary', 'secondary')
 CREATE INDEX idx_dual_candidates_geom ON dual_candidates USING GIST (geom_3857);
 CREATE INDEX idx_dual_candidates_key ON dual_candidates (highway, road_key);
 
--- Gom các đoạn 1 chiều cùng hạng đường, cùng tên/mã tuyến và nằm trong phạm vi eps := 35.0m
-DROP TABLE IF EXISTS dual_clusters;
-CREATE TABLE dual_clusters AS
+-- Lưu lại danh sách osm_id thuộc các cụm đã gộp để loại ra khi ghép đường đơn
+DROP TABLE IF EXISTS dual_clustered_members;
+CREATE TABLE dual_clustered_members AS
 WITH clustered AS (
     SELECT
         c1.osm_id,
@@ -66,7 +61,25 @@ WITH clustered AS (
         ST_ClusterDBSCAN(c1.geom_3857, eps := 35.0, minpoints := 2)
             OVER (PARTITION BY c1.highway, c1.road_key) AS cluster_id
     FROM dual_candidates c1
+),
+valid_clusters AS (
+    SELECT highway, road_key, cluster_id
+    FROM clustered
+    WHERE cluster_id IS NOT NULL
+    GROUP BY highway, road_key, cluster_id
+    HAVING COUNT(*) >= 2
 )
+SELECT c.osm_id, c.highway, c.road_key, c.name, c.ref, c.geom_3857, c.cluster_id
+FROM clustered c
+JOIN valid_clusters v
+  ON c.highway = v.highway
+ AND c.road_key = v.road_key
+ AND c.cluster_id = v.cluster_id;
+
+CREATE INDEX idx_dual_members_osmid ON dual_clustered_members (osm_id);
+
+DROP TABLE IF EXISTS dual_clusters;
+CREATE TABLE dual_clusters AS
 SELECT
     highway,
     road_key,
@@ -75,14 +88,11 @@ SELECT
     MAX(ref) AS ref,
     COUNT(*) AS part_count,
     ST_Union(geom_3857) AS union_geom
-FROM clustered
-WHERE cluster_id IS NOT NULL
-GROUP BY highway, road_key, cluster_id
-HAVING COUNT(*) >= 2;
+FROM dual_clustered_members
+GROUP BY highway, road_key, cluster_id;
 
 CREATE INDEX idx_dual_clusters_geom ON dual_clusters USING GIST (union_geom);
 
--- Tạo bảng kết quả rỗng trước, sau đó xử lý từng cluster an toàn
 DROP TABLE IF EXISTS merged_dual_roads;
 CREATE TABLE merged_dual_roads (
     fid bigserial PRIMARY KEY,
@@ -150,7 +160,7 @@ BEGIN
                 );
             END IF;
         END LOOP;
-        RAISE NOTICE 'Hoàn tất: % cụm dùng SFCGAL medial axis, % cụm fallback ST_LineMerge.', ok_sfcgal, fallback_count;
+        RAISE NOTICE 'Hoàn tất gộp đường đôi: % cụm dùng SFCGAL medial axis, % cụm fallback ST_LineMerge.', ok_sfcgal, fallback_count;
     ELSE
         RAISE NOTICE 'Không có st_approximatemedialaxis(geometry) -> dùng pure PostGIS.';
         INSERT INTO merged_dual_roads (class, name, ref, part_count, is_merged_dual, geom)
@@ -172,15 +182,7 @@ END $$;
 
 CREATE INDEX idx_merged_dual_roads_geom ON merged_dual_roads USING GIST (geom);
 
--- Xuất nhanh thống kê để kiểm tra trong log GitHub Actions
-SELECT
-    class,
-    COUNT(*) AS merged_segments,
-        ROUND((SUM(ST_Length(geom::geography)) / 1000.0)::numeric, 2) AS total_km
-
-FROM merged_dual_roads
-GROUP BY class
-ORDER BY total_km DESC;
+-- View FULL UNION ALL cho ogr2ogr (gồm cả đường đôi đã gộp + đường đơn giữ nguyên)
 DROP VIEW IF EXISTS vn_roads_merged;
 CREATE VIEW vn_roads_merged AS
 SELECT
@@ -189,5 +191,29 @@ SELECT
     ref,
     is_merged_dual,
     geom
-FROM merged_dual_roads;
+FROM merged_dual_roads
+WHERE geom IS NOT NULL
 
+UNION ALL
+
+SELECT
+    p.name,
+    p.highway,
+    p.ref,
+    FALSE AS is_merged_dual,
+    ST_Transform(ST_Force2D(p.way), 4326) AS geom
+FROM planet_osm_line p
+LEFT JOIN dual_clustered_members m ON p.osm_id = m.osm_id
+WHERE p.highway IN ('motorway', 'trunk', 'primary', 'secondary')
+  AND p.way IS NOT NULL
+  AND m.osm_id IS NULL;
+
+-- Xuất thống kê kiểm tra trong log GitHub Actions (đã ép kiểu ::numeric)
+SELECT
+    highway AS class,
+    is_merged_dual,
+    COUNT(*) AS segments,
+    ROUND((SUM(ST_Length(geom::geography)) / 1000.0)::numeric, 2) AS total_km
+FROM vn_roads_merged
+GROUP BY highway, is_merged_dual
+ORDER BY highway, is_merged_dual DESC;
