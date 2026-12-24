@@ -1,23 +1,25 @@
+```sql
 -- =============================================================================
--- merge_dual_carriageways.sql (v6.8 — Lái Xe Việt)
+-- merge_dual_carriageways.sql (v6.9 — Lái Xe Việt)
 -- Mục đích: Gộp các cặp đường đôi 1 chiều song song (motorway, trunk, primary,
 -- secondary) thành 1 đường tim duy nhất có thuộc tính `is_merged_dual = true`
 -- để lớp `vn-merged-roads-src` trên MapLibre hiển thị gọn đẹp, không bị tách đôi.
 --
 -- Cách dùng trong repo `anhtuankhmt1-gif/Laixeviet-maps`:
---   1. Ghi đè file `.github/workflows/scripts/merge_dual_carriageways.sql`
---      (hoặc `scripts/merge_dual_carriageways.sql` tùy cấu hình workflow).
+--   1. Ghi đè file `.github/workflows/scripts/merge_dual_carriageways.sql`.
 --   2. Chạy lại GitHub Actions workflow `build-pmtiles`.
 --
--- Lưu ý tương thích:
---   - Tự thử bật `postgis_sfcgal` nếu image có sẵn để dùng `ST_ApproximateMedialAxis`.
---   - Nếu runner không có `postgis_sfcgal`, tự động fallback sang pure PostGIS
---     (`ST_LineMerge` + `ST_SimplifyPreserveTopology`) để không bị lỗi dừng job.
+-- Cải tiến v6.9:
+--   - Làm sạch polygon hành lang bằng `ST_MakeValid` + `ST_SimplifyPreserveTopology`
+--     trước khi đưa vào `ST_ApproximateMedialAxis` (chạy nhanh hơn & ít lỗi CGAL).
+--   - Bọc từng cluster trong `BEGIN ... EXCEPTION WHEN OTHERS` để nếu 1 vài cụm
+--     OSM lỗi hình học, tự fallback `ST_LineMerge` cho riêng cụm đó chứ KHÔNG
+--     làm sập cả job GitHub Actions.
+--   - Vẫn giữ tự phát hiện `postgis_sfcgal` (không có thì chạy pure PostGIS).
 -- =============================================================================
 
 CREATE EXTENSION IF NOT EXISTS postgis;
 
--- Thử bật postgis_sfcgal nếu có sẵn trên hệ thống (không lỗi nếu thiếu)
 DO $$
 BEGIN
     CREATE EXTENSION IF NOT EXISTS postgis_sfcgal;
@@ -80,84 +82,91 @@ HAVING COUNT(*) >= 2;
 
 CREATE INDEX idx_dual_clusters_geom ON dual_clusters USING GIST (union_geom);
 
--- Sinh đường tim hợp nhất:
---   • Có postgis_sfcgal -> ST_ApproximateMedialAxis(ST_Buffer(...))
---   • Không có postgis_sfcgal -> pure PostGIS (ST_LineMerge + ST_SimplifyPreserveTopology)
+-- Tạo bảng kết quả rỗng trước, sau đó xử lý từng cluster an toàn
 DROP TABLE IF EXISTS merged_dual_roads;
+CREATE TABLE merged_dual_roads (
+    fid bigserial PRIMARY KEY,
+    class text,
+    name text,
+    ref text,
+    part_count bigint,
+    is_merged_dual boolean,
+    geom geometry(Geometry, 4326)
+);
+
 DO $$
 DECLARE
     has_medial_axis boolean := (to_regprocedure('st_approximatemedialaxis(geometry)') IS NOT NULL);
+    rec record;
+    corridor geometry;
+    center_3857 geometry;
+    ok_sfcgal bigint := 0;
+    fallback_count bigint := 0;
 BEGIN
     IF has_medial_axis THEN
-        RAISE NOTICE 'Dùng nhánh ST_ApproximateMedialAxis (postgis_sfcgal).';
-        EXECUTE $sql$
-            CREATE TABLE merged_dual_roads AS
-            WITH buffered AS (
-                SELECT
-                    highway,
-                    name,
-                    ref,
-                    part_count,
-                    ST_Buffer(
-                        union_geom,
-                        19.0,
-                        'endcap=flat join=round'
-                    ) AS corridor_geom,
-                    union_geom
-                FROM dual_clusters
-            ),
-            centerlined AS (
-                SELECT
-                    highway,
-                    name,
-                    ref,
-                    part_count,
-                    COALESCE(
-                        NULLIF(
-                            ST_LineMerge(ST_ApproximateMedialAxis(corridor_geom)),
-                            ST_GeomFromText('GEOMETRYCOLLECTION EMPTY', 3857)
-                        ),
-                        ST_LineMerge(union_geom)
-                    ) AS center_geom_3857
-                FROM buffered
-            )
-            SELECT
-                ROW_NUMBER() OVER () AS fid,
-                highway AS class,
-                name,
-                ref,
-                part_count,
-                TRUE AS is_merged_dual,
-                ST_Transform(ST_Force2D(center_geom_3857), 4326) AS geom
-            FROM centerlined
-            WHERE center_geom_3857 IS NOT NULL
-              AND NOT ST_IsEmpty(center_geom_3857);
-        $sql$;
+        RAISE NOTICE 'Dùng ST_ApproximateMedialAxis theo từng cluster (có bảo vệ EXCEPTION).';
+        FOR rec IN
+            SELECT highway, name, ref, part_count, union_geom
+            FROM dual_clusters
+        LOOP
+            center_3857 := NULL;
+            BEGIN
+                corridor := ST_CollectionExtract(
+                    ST_MakeValid(
+                        ST_Force2D(
+                            ST_SimplifyPreserveTopology(
+                                ST_Buffer(rec.union_geom, 19.0, 'endcap=flat join=round'),
+                                1.0
+                            )
+                        )
+                    ),
+                    3
+                );
+                IF corridor IS NOT NULL AND NOT ST_IsEmpty(corridor) THEN
+                    EXECUTE 'SELECT ST_LineMerge(ST_ApproximateMedialAxis($1))'
+                        INTO center_3857
+                        USING corridor;
+                END IF;
+                IF center_3857 IS NULL OR ST_IsEmpty(center_3857) THEN
+                    center_3857 := ST_SimplifyPreserveTopology(ST_LineMerge(rec.union_geom), 2.0);
+                    fallback_count := fallback_count + 1;
+                ELSE
+                    ok_sfcgal := ok_sfcgal + 1;
+                END IF;
+            EXCEPTION WHEN OTHERS THEN
+                center_3857 := ST_SimplifyPreserveTopology(ST_LineMerge(rec.union_geom), 2.0);
+                fallback_count := fallback_count + 1;
+            END;
+
+            IF center_3857 IS NOT NULL AND NOT ST_IsEmpty(center_3857) THEN
+                INSERT INTO merged_dual_roads (class, name, ref, part_count, is_merged_dual, geom)
+                VALUES (
+                    rec.highway,
+                    rec.name,
+                    rec.ref,
+                    rec.part_count,
+                    TRUE,
+                    ST_Transform(ST_Force2D(center_3857), 4326)
+                );
+            END IF;
+        END LOOP;
+        RAISE NOTICE 'Hoàn tất: % cụm dùng SFCGAL medial axis, % cụm fallback ST_LineMerge.', ok_sfcgal, fallback_count;
     ELSE
-        RAISE NOTICE 'Không tìm thấy st_approximatemedialaxis(geometry) -> dùng nhánh fallback pure PostGIS.';
-        EXECUTE $sql$
-            CREATE TABLE merged_dual_roads AS
-            WITH centerlined AS (
-                SELECT
-                    highway,
-                    name,
-                    ref,
-                    part_count,
-                    ST_SimplifyPreserveTopology(ST_LineMerge(union_geom), 2.0) AS center_geom_3857
-                FROM dual_clusters
-            )
-            SELECT
-                ROW_NUMBER() OVER () AS fid,
-                highway AS class,
-                name,
-                ref,
-                part_count,
-                TRUE AS is_merged_dual,
-                ST_Transform(ST_Force2D(center_geom_3857), 4326) AS geom
-            FROM centerlined
-            WHERE center_geom_3857 IS NOT NULL
-              AND NOT ST_IsEmpty(center_geom_3857);
-        $sql$;
+        RAISE NOTICE 'Không có st_approximatemedialaxis(geometry) -> dùng pure PostGIS.';
+        INSERT INTO merged_dual_roads (class, name, ref, part_count, is_merged_dual, geom)
+        SELECT
+            highway AS class,
+            name,
+            ref,
+            part_count,
+            TRUE AS is_merged_dual,
+            ST_Transform(
+                ST_Force2D(ST_SimplifyPreserveTopology(ST_LineMerge(union_geom), 2.0)),
+                4326
+            ) AS geom
+        FROM dual_clusters
+        WHERE union_geom IS NOT NULL
+          AND NOT ST_IsEmpty(union_geom);
     END IF;
 END $$;
 
@@ -171,3 +180,4 @@ SELECT
 FROM merged_dual_roads
 GROUP BY class
 ORDER BY total_km DESC;
+```
