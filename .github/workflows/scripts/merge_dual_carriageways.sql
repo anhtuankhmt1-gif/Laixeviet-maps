@@ -1,4 +1,4 @@
-```sql
+
 -- =============================================================================
 -- merge_dual_carriageways.sql (v6.9 — Lái Xe Việt)
 -- Mục đích: Gộp các cặp đường đôi 1 chiều song song (motorway, trunk, primary,
@@ -180,4 +180,4 @@ SELECT
 FROM merged_dual_roads
 GROUP BY class
 ORDER BY total_km DESC;
-```
+
