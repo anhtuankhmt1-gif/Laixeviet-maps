@@ -181,4 +181,13 @@ SELECT
 FROM merged_dual_roads
 GROUP BY class
 ORDER BY total_km DESC;
+DROP VIEW IF EXISTS vn_roads_merged;
+CREATE VIEW vn_roads_merged AS
+SELECT
+    name,
+    class AS highway,
+    ref,
+    is_merged_dual,
+    geom
+FROM merged_dual_roads;
 
