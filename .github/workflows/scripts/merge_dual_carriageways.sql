@@ -1,19 +1,31 @@
 -- =============================================================================
--- merge_dual_carriageways.sql (v6.7 — Lái Xe Việt)
+-- merge_dual_carriageways.sql (v6.8 — Lái Xe Việt)
 -- Mục đích: Gộp các cặp đường đôi 1 chiều song song (motorway, trunk, primary,
 -- secondary) thành 1 đường tim duy nhất có thuộc tính `is_merged_dual = true`
 -- để lớp `vn-merged-roads-src` trên MapLibre hiển thị gọn đẹp, không bị tách đôi.
 --
 -- Cách dùng trong repo `anhtuankhmt1-gif/Laixeviet-maps`:
---   1. Ghi đè file `scripts/merge_dual_carriageways.sql`.
---   2. Chạy lại GitHub Actions workflow tạo `vietnam-merged.pmtiles`.
+--   1. Ghi đè file `.github/workflows/scripts/merge_dual_carriageways.sql`
+--      (hoặc `scripts/merge_dual_carriageways.sql` tùy cấu hình workflow).
+--   2. Chạy lại GitHub Actions workflow `build-pmtiles`.
+--
+-- Lưu ý tương thích:
+--   - Tự thử bật `postgis_sfcgal` nếu image có sẵn để dùng `ST_ApproximateMedialAxis`.
+--   - Nếu runner không có `postgis_sfcgal`, tự động fallback sang pure PostGIS
+--     (`ST_LineMerge` + `ST_SimplifyPreserveTopology`) để không bị lỗi dừng job.
 -- =============================================================================
 
 CREATE EXTENSION IF NOT EXISTS postgis;
 
--- Điều chỉnh ngưỡng gộp tại đây nếu cần:
---   eps_meters: khoảng cách cực đại (mét) giữa hai tim đường song song cùng tên/hạng
---   buf_meters: bán kính buffer để gom hành lang đường đôi trước khi lấy tim
+-- Thử bật postgis_sfcgal nếu có sẵn trên hệ thống (không lỗi nếu thiếu)
+DO $$
+BEGIN
+    CREATE EXTENSION IF NOT EXISTS postgis_sfcgal;
+    RAISE NOTICE 'Đã bật extension postgis_sfcgal -> dùng ST_ApproximateMedialAxis';
+EXCEPTION WHEN OTHERS THEN
+    RAISE NOTICE 'Không có postgis_sfcgal (%) -> sẽ dùng fallback pure PostGIS (ST_LineMerge)', SQLERRM;
+END $$;
+
 DO $$
 BEGIN
     RAISE NOTICE 'Bắt đầu gộp đường đôi (motorway/trunk/primary/secondary), eps=35.0m, buffer=19.0m';
@@ -68,46 +80,86 @@ HAVING COUNT(*) >= 2;
 
 CREATE INDEX idx_dual_clusters_geom ON dual_clusters USING GIST (union_geom);
 
--- Sinh đường tim hợp nhất bằng ST_ApproximateMedialAxis (fallback sang ST_LineMerge/ST_Collect)
+-- Sinh đường tim hợp nhất:
+--   • Có postgis_sfcgal -> ST_ApproximateMedialAxis(ST_Buffer(...))
+--   • Không có postgis_sfcgal -> pure PostGIS (ST_LineMerge + ST_SimplifyPreserveTopology)
 DROP TABLE IF EXISTS merged_dual_roads;
-CREATE TABLE merged_dual_roads AS
-WITH buffered AS (
-    SELECT
-        highway,
-        name,
-        ref,
-        part_count,
-        ST_Buffer(
-            union_geom,
-            19.0,
-            'endcap=flat join=round'
-        ) AS corridor_geom,
-        union_geom
-    FROM dual_clusters
-),
-centerlined AS (
-    SELECT
-        highway,
-        name,
-        ref,
-        part_count,
-        COALESCE(
-            NULLIF(ST_LineMerge(ST_ApproximateMedialAxis(corridor_geom)), ST_GeomFromText('GEOMETRYCOLLECTION EMPTY', 3857)),
-            ST_LineMerge(union_geom)
-        ) AS center_geom_3857
-    FROM buffered
-)
-SELECT
-    ROW_NUMBER() OVER () AS fid,
-    highway AS class,
-    name,
-    ref,
-    part_count,
-    TRUE AS is_merged_dual,
-    ST_Transform(ST_Force2D(center_geom_3857), 4326) AS geom
-FROM centerlined
-WHERE center_geom_3857 IS NOT NULL
-  AND NOT ST_IsEmpty(center_geom_3857);
+DO $$
+DECLARE
+    has_medial_axis boolean := (to_regprocedure('st_approximatemedialaxis(geometry)') IS NOT NULL);
+BEGIN
+    IF has_medial_axis THEN
+        RAISE NOTICE 'Dùng nhánh ST_ApproximateMedialAxis (postgis_sfcgal).';
+        EXECUTE $sql$
+            CREATE TABLE merged_dual_roads AS
+            WITH buffered AS (
+                SELECT
+                    highway,
+                    name,
+                    ref,
+                    part_count,
+                    ST_Buffer(
+                        union_geom,
+                        19.0,
+                        'endcap=flat join=round'
+                    ) AS corridor_geom,
+                    union_geom
+                FROM dual_clusters
+            ),
+            centerlined AS (
+                SELECT
+                    highway,
+                    name,
+                    ref,
+                    part_count,
+                    COALESCE(
+                        NULLIF(
+                            ST_LineMerge(ST_ApproximateMedialAxis(corridor_geom)),
+                            ST_GeomFromText('GEOMETRYCOLLECTION EMPTY', 3857)
+                        ),
+                        ST_LineMerge(union_geom)
+                    ) AS center_geom_3857
+                FROM buffered
+            )
+            SELECT
+                ROW_NUMBER() OVER () AS fid,
+                highway AS class,
+                name,
+                ref,
+                part_count,
+                TRUE AS is_merged_dual,
+                ST_Transform(ST_Force2D(center_geom_3857), 4326) AS geom
+            FROM centerlined
+            WHERE center_geom_3857 IS NOT NULL
+              AND NOT ST_IsEmpty(center_geom_3857);
+        $sql$;
+    ELSE
+        RAISE NOTICE 'Không tìm thấy st_approximatemedialaxis(geometry) -> dùng nhánh fallback pure PostGIS.';
+        EXECUTE $sql$
+            CREATE TABLE merged_dual_roads AS
+            WITH centerlined AS (
+                SELECT
+                    highway,
+                    name,
+                    ref,
+                    part_count,
+                    ST_SimplifyPreserveTopology(ST_LineMerge(union_geom), 2.0) AS center_geom_3857
+                FROM dual_clusters
+            )
+            SELECT
+                ROW_NUMBER() OVER () AS fid,
+                highway AS class,
+                name,
+                ref,
+                part_count,
+                TRUE AS is_merged_dual,
+                ST_Transform(ST_Force2D(center_geom_3857), 4326) AS geom
+            FROM centerlined
+            WHERE center_geom_3857 IS NOT NULL
+              AND NOT ST_IsEmpty(center_geom_3857);
+        $sql$;
+    END IF;
+END $$;
 
 CREATE INDEX idx_merged_dual_roads_geom ON merged_dual_roads USING GIST (geom);
 
